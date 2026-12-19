@@ -1,7 +1,7 @@
-
 import pandas as pd
 import streamlit as st
 from pathlib import Path
+from io import BytesIO
 
 st.set_page_config(
     page_title="Dashboard Monitoring Progress DIV RSL",
@@ -10,7 +10,7 @@ st.set_page_config(
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_FILE = BASE_DIR / "MONITORING PROGRESS DIV RSL.xlsx"
+DATA_FILE = BASE_DIR / "MONITORING KONTRAK DIV RSL.xlsx"
 SHEETS = ["MON.PROGRESS-232425", "MON.PROGRESS 2026"]
 
 
@@ -27,6 +27,8 @@ def load_data():
         if missing:
             raise ValueError(f"{sheet}: missing columns {missing}")
 
+        # Keep records with Contract and Scope. COD and CHARGECODE may be blank
+        # in the source and are preserved as blank rather than inferred.
         valid = (
             df["NOMOR KONTRAK/SPMK"].notna()
             & df["NAMA PEKERJAAN"].notna()
@@ -37,21 +39,62 @@ def load_data():
         df = df.loc[valid].copy()
         df["Contract"] = df["NOMOR KONTRAK/SPMK"].astype(str).str.strip()
         df["Scope"] = df["NAMA PEKERJAAN"].astype(str).str.strip()
-        # COD is taken from the original COD field in the source workbook.
-        # Blank COD values are preserved as blank; they are not inferred.
         df["COD"] = df["COD"].fillna("").astype(str).str.strip()
         df["CHARGECODE"] = df["CHARGECODE"].fillna("").astype(str).str.strip()
-        df["Unique Code"] = (
-            df["Contract"] + " | " + df["Scope"] + " | " + df["COD"]
-        )
         df["Source"] = sheet
         frames.append(df)
 
+    # Consolidate the two source sheets without changing either source sheet.
     data = pd.concat(frames, ignore_index=True, sort=False)
 
-    # The agreed unique identity is Contract + Scope + COD.
-    if data["Unique Code"].duplicated().any():
-        raise ValueError("Duplicate Unique Code detected in source data.")
+    # Default identity:
+    # - COD populated: Contract + Scope + COD
+    # - COD blank: Contract + Scope
+    data["Unique Code"] = data["Contract"] + " | " + data["Scope"]
+    has_cod = data["COD"].ne("")
+    data.loc[has_cod, "Unique Code"] = (
+        data.loc[has_cod, "Contract"]
+        + " | "
+        + data.loc[has_cod, "Scope"]
+        + " | "
+        + data.loc[has_cod, "COD"]
+    )
+
+    # For repeated Contract + Scope combinations where COD is blank,
+    # append CHARGECODE so distinct monitoring records remain distinct.
+    blank_cod = data["COD"].eq("")
+    duplicate_blank_cod = blank_cod & data.duplicated(
+        subset=["Contract", "Scope"], keep=False
+    )
+
+    missing_discriminator = duplicate_blank_cod & data["CHARGECODE"].eq("")
+    if missing_discriminator.any():
+        rows = data.index[missing_discriminator].tolist()
+        raise ValueError(
+            "Repeated Contract + Scope with blank COD has blank CHARGECODE "
+            f"in consolidated row(s): {rows}. Please check the source workbook."
+        )
+
+    data.loc[duplicate_blank_cod, "Unique Code"] = (
+        data.loc[duplicate_blank_cod, "Contract"]
+        + " | "
+        + data.loc[duplicate_blank_cod, "Scope"]
+        + " | CHARGECODE: "
+        + data.loc[duplicate_blank_cod, "CHARGECODE"]
+    )
+
+    # Final safeguard: never silently drop or merge duplicate identities.
+    duplicate_codes = data["Unique Code"].duplicated(keep=False)
+    if duplicate_codes.any():
+        duplicate_rows = data.loc[
+            duplicate_codes,
+            ["Contract", "Scope", "COD", "CHARGECODE", "Source", "Unique Code"],
+        ]
+        raise ValueError(
+            "Duplicate Unique Code remains after applying the identity rule. "
+            "Please inspect these records:\n"
+            + duplicate_rows.to_string(index=False)
+        )
 
     return data
 
@@ -85,11 +128,13 @@ st.info(
 # -------------------------
 st.sidebar.header("Filter Monitoring")
 
+
 def options(col):
     if col not in df.columns:
         return []
     values = clean_text(df[col])
     return sorted([x for x in values.unique() if x])
+
 
 filter_fields = [
     ("BIDANG", "Bidang"),
@@ -129,8 +174,10 @@ st.header("Executive Summary")
 
 counts = status_counts(filtered)
 
+
 def n(status):
     return int(counts.get(status, 0))
+
 
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Total Unique Code", f"{len(filtered):,}")
@@ -194,14 +241,13 @@ detail_cols = [c for c in detail_cols if c in filtered.columns]
 
 detail = filtered[detail_cols].copy()
 
-# Export the currently filtered monitoring population.
-from io import BytesIO
 
 def export_to_excel(data):
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         data.to_excel(writer, index=False, sheet_name="Filtered Data")
     return output.getvalue()
+
 
 export_col1, export_col2 = st.columns([1, 4])
 with export_col1:
